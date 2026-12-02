@@ -7,6 +7,8 @@ import { COLOR_PRESETS, FORMAT_PRESETS, GAME_PRESETS } from '../lib/presets';
 import { downloadBlob, formatTime, safeFilename } from '../lib/util';
 import { allHighlightRefs, analyzeAsset, createMontage, createShort, cutDeadTime, generateCaptions, retuneHighlights } from '../ai/actions';
 import { DEFAULT_MONTAGE } from '../ai/montage';
+import { styleToOptions, type MontageStyle } from '../ai/style';
+import { StylePicker } from './StylePicker';
 import { WHISPER_MODELS, captionsToSrt } from '../ai/captions';
 import { createMediaClip, trackEnd } from '../store/timelineOps';
 import { Empty, Progress, Section, Select, Slider, TextInput, Toggle, guard } from './ui';
@@ -198,12 +200,27 @@ function MontageSection({ picked }: { picked: string[] }) {
   const music = project.assets.filter((a) => a.kind === 'audio');
   const cams = project.assets.filter((a) => a.kind === 'video' && a.role === 'facecam');
   const [o, setO] = useState({ ...DEFAULT_MONTAGE, format: 'current', musicId: music.find((m) => m.role === 'music')?.id ?? '', camId: '' });
-  const set = (p: Partial<typeof o>) => setO({ ...o, ...p });
+  const [style, setStyle] = useState<MontageStyle | undefined>();
+  const set = (p: Partial<typeof o>) => setO((prev) => ({ ...prev, ...p }));
+  const sourceColor = project.assets.find((a) => a.kind === 'video' && a.role !== 'facecam' && a.analysis?.color)?.analysis?.color;
+  const pickStyle = (s: MontageStyle | undefined) => {
+    setStyle(s);
+    if (s) set(styleToOptions(s));
+    else
+      setO((prev) => ({
+        ...prev,
+        transition: prev.transition === 'match' ? DEFAULT_MONTAGE.transition : prev.transition,
+        colorPreset: prev.colorPreset === 'match' ? DEFAULT_MONTAGE.colorPreset : prev.colorPreset,
+      }));
+  };
+  const cutOpts = style ? [{ value: 'match' as const, label: 'Match style (mix)' }, ...TRANSITION_OPTS] : TRANSITION_OPTS;
+  const lookOpts = [...(style && (style.color || style.filters) ? [{ value: 'match', label: 'Match style' }] : []), ...Object.entries(COLOR_PRESETS).map(([k, v]) => ({ value: k, label: v.label }))];
   const build = () =>
     guard(async () => {
       const fmt = FORMAT_PRESETS.find((f) => f.id === o.format);
       await createMontage({
         ...o,
+        style,
         highlightIds: picked.length ? picked : undefined,
         music: music.find((m) => m.id === o.musicId),
         facecam: cams.find((c) => c.id === o.camId),
@@ -212,14 +229,15 @@ function MontageSection({ picked }: { picked: string[] }) {
     });
   return (
     <Section title="3 · Auto montage">
+      <StylePicker style={style} onChange={pickStyle} sourceColor={sourceColor} />
       <Slider label="Target length" value={o.targetLength} min={0} max={600} step={5} onChange={(v) => set({ targetLength: v })} format={(v) => (v === 0 ? 'all highlights' : formatTime(v, false))} />
       <div className="grid2">
         <Select label="Order" value={o.order} options={[{ value: 'best-last', label: 'Save the best for last' }, { value: 'chronological', label: 'Chronological' }, { value: 'best-first', label: 'Best first (hook)' }]} onChange={(v) => set({ order: v })} />
-        <Select label="Cuts" value={o.transition} options={TRANSITION_OPTS} onChange={(v) => set({ transition: v })} />
+        <Select<TransitionKind | 'match'> label="Cuts" value={o.transition} options={cutOpts} onChange={(v) => set({ transition: v })} />
       </div>
       <div className="grid2">
         <Select label="Music" value={o.musicId} options={[{ value: '', label: 'No music' }, ...music.map((m) => ({ value: m.id, label: m.name }))]} onChange={(v) => set({ musicId: v })} />
-        <Select label="Look" value={o.colorPreset} options={Object.entries(COLOR_PRESETS).map(([k, v]) => ({ value: k, label: v.label }))} onChange={(v) => set({ colorPreset: v })} />
+        <Select label="Look" value={o.colorPreset} options={lookOpts} onChange={(v) => set({ colorPreset: v })} />
       </div>
       <div className="grid2">
         <Select label="Format" value={o.format} options={[{ value: 'current', label: 'Same as project' }, ...FORMAT_PRESETS.map((f) => ({ value: f.id, label: f.label }))]} onChange={(v) => set({ format: v })} />
@@ -232,6 +250,7 @@ function MontageSection({ picked }: { picked: string[] }) {
         <Toggle label="Kill counter" checked={o.killCounter} onChange={(v) => set({ killCounter: v })} />
         <Toggle label="Cut on the beat" checked={o.beatSync} onChange={(v) => set({ beatSync: v })} hint="Needs a music track" />
       </div>
+      {style && style.beatSync >= 0.3 && !o.musicId && <p className="muted" style={{ margin: 0, fontSize: 11 }}>This style cuts on the beat. Add a music track (Media tab, role "Music") to get the full effect.</p>}
       <TextInput label="Intro title (optional)" value={o.introTitle} placeholder="e.g. RADIANT GRIND EP. 4" onChange={(v) => set({ introTitle: v })} />
       <TextInput label="End card" value={o.endCard} onChange={(v) => set({ endCard: v })} />
       <button className="primary block" onClick={build}><Clapperboard size={15} /> Build montage{picked.length ? ` (${picked.length} picked)` : ''}</button>

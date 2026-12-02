@@ -8,7 +8,9 @@ import { useSettings } from '../store/settings';
 import { COLOR_PRESETS, TEXT_PRESETS } from '../lib/presets';
 import { formatTime, uid } from '../lib/util';
 import { createTextClip, findClip, projectDuration, setClipSpeed } from '../store/timelineOps';
-import { allHighlightRefs, analyzeAsset, applyFacecam, createMontage, createShort, cutDeadTime, generateCaptions } from './actions';
+import { allHighlightRefs, analyzeAsset, applyFacecam, createMontage, createShort, cutDeadTime, findStyle, generateCaptions } from './actions';
+import { BUILTIN_STYLES, styleToOptions, type MontageStyle } from './style';
+import { listStyles } from '../store/persist';
 import { anthropicClient, describeError, fallbackParams } from './llm';
 import type { ShortLayout } from './montage';
 
@@ -36,6 +38,7 @@ const TOOLS: Tool[] = [
       intro_title: { type: 'string' },
       color_preset: { type: 'string', enum: Object.keys(COLOR_PRESETS) },
       highlight_ids: { type: 'array', items: { type: 'string' }, description: 'Optional subset of highlight ids' },
+      style: { type: 'string', description: 'Optional editing style to copy: "Hype: fast cuts", "Cinematic: slow and moody", "Clean: whole plays", or the name of a style the user learned from a reference montage. Sets pacing, beat sync, transition mix and colour.' },
     }),
   },
   { name: 'remove_dead_time', description: 'Long-form edit of a full match: keep action, cut dead time. Creates a NEW project.', input_schema: obj({ asset_id: { type: 'string' }, aggressiveness: { type: 'number', description: '0 (keep most) .. 1 (only peak action). Default 0.4' } }, ['asset_id']) },
@@ -109,15 +112,26 @@ async function runTool(name: string, input: Record<string, unknown>): Promise<un
       return { kills: a.analysis?.kills.length, highlights: a.analysis?.highlights.map((h) => ({ id: h.id, label: h.label, start: h.start, end: h.end })), bpm: a.analysis?.bpm };
     }
     case 'build_montage': {
+      let style: MontageStyle | undefined;
+      if (typeof input.style === 'string' && input.style.trim()) {
+        style = await findStyle(input.style);
+        if (!style) {
+          const names = [...BUILTIN_STYLES, ...(await listStyles())].map((x) => x.name);
+          return { error: `No style named "${input.style}". Available: ${names.join(', ')}` };
+        }
+      }
+      const styleDefaults: Partial<ReturnType<typeof styleToOptions>> = style ? styleToOptions(style) : {};
       const p = await createMontage({
-        targetLength: input.target_length as number | undefined,
+        style,
+        targetLength: (input.target_length as number | undefined) ?? styleDefaults.targetLength,
         order: input.order as 'chronological' | undefined,
-        transition: input.transition as TransitionKind | undefined,
+        transition: (input.transition as TransitionKind | undefined) ?? (style ? 'match' : undefined),
         zoomOnKills: input.zoom_on_kills as boolean | undefined,
         callouts: input.callouts as boolean | undefined,
         slowmoFinale: input.slowmo_finale as boolean | undefined,
         introTitle: (input.intro_title as string) ?? '',
-        colorPreset: input.color_preset as string | undefined,
+        colorPreset: (input.color_preset as string | undefined) ?? styleDefaults.colorPreset,
+        beatSync: styleDefaults.beatSync,
         highlightIds: input.highlight_ids as string[] | undefined,
       } as never);
       return { created: p.name, duration: projectDuration(p) };

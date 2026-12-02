@@ -45,8 +45,18 @@ export interface AssetAnalysis {
   /** Beat times in seconds (for music assets). */
   beats?: number[];
   bpm?: number;
+  /** Typical look of the footage (medians), used to colour-match it to a reference style. */
+  color?: ColorStats;
   game: GamePreset;
   analyzedAt: number;
+}
+
+/** Absolute look statistics of a video, all 0..1. */
+export interface ColorStats {
+  luma: number; // mean brightness
+  contrast: number; // brightness standard deviation
+  saturation: number; // mean HSV saturation
+  vignette: number; // centre minus edge brightness
 }
 
 export interface Highlight {

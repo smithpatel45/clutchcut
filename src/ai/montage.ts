@@ -1,7 +1,8 @@
 // AI auto-editors: turn analyzed gameplay into a finished timeline.
-import type { Asset, Highlight, MediaClip, Project, TextClip, TransitionKind } from '../types';
+import type { Asset, ColorFilters, Highlight, MediaClip, Project, TextClip, TransitionKind } from '../types';
 import { COLOR_PRESETS, FACECAM_LAYOUTS, calloutText } from '../lib/presets';
-import { uid } from '../lib/util';
+import { clamp, uid } from '../lib/util';
+import { styleFilters, transitionPicker, type MontageStyle } from './style';
 import { createMediaClip, createTextClip, newProject, newTrack } from '../store/timelineOps';
 import { keepSegments, snapToBeat } from './dsp';
 
@@ -14,13 +15,15 @@ export interface MontageOptions {
   name: string;
   targetLength: number; // seconds, 0 = use all selected
   order: 'chronological' | 'best-last' | 'best-first';
-  transition: TransitionKind;
+  /** 'match' = mix transitions like the selected style. */
+  transition: TransitionKind | 'match';
   zoomOnKills: boolean;
   callouts: boolean;
   killCounter: boolean;
   slowmoFinale: boolean;
   introTitle: string;
   endCard: string;
+  /** Key of COLOR_PRESETS, or 'match' = colour-match each recording to the style. */
   colorPreset: string;
   music?: Asset;
   musicVolume: number;
@@ -29,6 +32,8 @@ export interface MontageOptions {
   height: number;
   fps: number;
   facecam?: Asset;
+  /** Edit like a reference montage (pacing, beat sync, transitions, colour). */
+  style?: MontageStyle;
 }
 
 export const DEFAULT_MONTAGE: Omit<MontageOptions, 'name' | 'width' | 'height' | 'fps'> = {
@@ -50,14 +55,54 @@ function killsIn(asset: Asset, h: Highlight): number[] {
   return (asset.analysis?.kills ?? []).filter((k) => k >= h.start && k <= h.end);
 }
 
-export function selectHighlights(refs: HighlightRef[], target: number, order: MontageOptions['order']): HighlightRef[] {
+/** A continuous piece of source footage that becomes one shot in the montage. */
+export interface Shot {
+  in: number;
+  out: number;
+  kills: number[];
+}
+
+/**
+ * Splits a highlight into shots. Without a target shot length the whole play is one shot.
+ * With one (fast styles), each kill gets its own short shot that lands the kill ~70% in,
+ * so the edit keeps the payoff and drops the walking in between.
+ */
+export function planShots(ref: HighlightRef, shotLen?: number): Shot[] {
+  const { asset, highlight: h } = ref;
+  const start = h.start;
+  const end = Math.min(asset.duration, h.end);
+  const kills = killsIn(asset, h);
+  if (!shotLen || shotLen >= (end - start) * 0.75) return [{ in: start, out: end, kills }];
+  const lead = shotLen * 0.7;
+  const tail = shotLen * 0.3;
+  const anchors = kills.length ? kills : [h.peak];
+  const merged: Shot[] = [];
+  for (const k of anchors) {
+    const s: Shot = { in: Math.max(start, k - lead), out: Math.min(end, k + tail), kills: kills.includes(k) ? [k] : [] };
+    const last = merged[merged.length - 1];
+    if (last && s.in <= last.out + 0.15) {
+      last.out = Math.max(last.out, s.out);
+      last.kills.push(...s.kills);
+    } else merged.push(s);
+  }
+  return merged.filter((s) => s.out - s.in >= 0.4);
+}
+
+const shotsLength = (shots: Shot[]) => shots.reduce((a, s) => a + s.out - s.in, 0);
+
+export function selectHighlights(
+  refs: HighlightRef[],
+  target: number,
+  order: MontageOptions['order'],
+  lengthOf: (r: HighlightRef) => number = (r) => r.highlight.end - r.highlight.start,
+): HighlightRef[] {
   let chosen = refs;
   if (target > 0) {
     const byScore = [...refs].sort((a, b) => b.highlight.score - a.highlight.score);
     chosen = [];
     let total = 0;
     for (const r of byScore) {
-      const d = r.highlight.end - r.highlight.start;
+      const d = lengthOf(r);
       if (total + d > target * 1.1 && chosen.length) continue;
       chosen.push(r);
       total += d;
@@ -71,86 +116,130 @@ export function selectHighlights(refs: HighlightRef[], target: number, order: Mo
   return order === 'best-last' ? [...rest, best] : [best, ...rest];
 }
 
+const SLOWMO = { before: 0.5, after: 0.9, speed: 0.4 };
+
 /** Builds a complete highlight montage project. `base` provides the asset list. */
 export function buildMontage(base: Project, refs: HighlightRef[], o: MontageOptions): Project {
   const p = newProject(o.name, o.width, o.height, o.fps);
   p.assets = structuredClone(base.assets);
   const [captions, callouts, overlay, video, music] = p.tracks;
-  const filters = { ...(COLOR_PRESETS[o.colorPreset] ?? COLOR_PRESETS.none).filters };
+  const style = o.style;
   const beats = o.music?.analysis?.beats;
+  const snapBeats = o.beatSync && beats && beats.length > 1 ? beats : undefined;
+  const period = snapBeats ? snapBeats[1] - snapBeats[0] : 0.5;
   const vertical = o.height > o.width;
 
-  const list = selectHighlights(refs, o.targetLength, o.order);
+  // look: a fixed preset, or colour-matched per recording
+  const filterCache = new Map<string, ColorFilters>();
+  const filtersFor = (asset: Asset): ColorFilters => {
+    if (o.colorPreset === 'match' && style) {
+      if (!filterCache.has(asset.id)) filterCache.set(asset.id, styleFilters(style, asset.analysis?.color));
+      return { ...filterCache.get(asset.id)! };
+    }
+    return { ...(COLOR_PRESETS[o.colorPreset] ?? COLOR_PRESETS.none).filters };
+  };
+  const nextTransition: () => TransitionKind =
+    o.transition === 'match' ? (style ? transitionPicker(style.transitions) : () => 'flash') : () => o.transition as TransitionKind;
+
+  const baseShot = style ? clamp(style.shotMedian, 0.6, 12) : undefined;
+  const pacing = style?.pacing?.length ? style.pacing : [1];
+  const naturalLength = (r: HighlightRef) => (baseShot ? shotsLength(planShots(r, baseShot)) : r.highlight.end - r.highlight.start);
+  const list = selectHighlights(refs, o.targetLength, o.order, naturalLength);
+  const estTotal = Math.max(1, o.targetLength > 0 ? o.targetLength : list.reduce((a, r) => a + naturalLength(r), 0));
+
   let cursor = 0;
   let killCount = 0;
+  let cutIndex = 0;
   list.forEach((ref, idx) => {
     const { asset, highlight: h } = ref;
-    const isFinale = idx === list.length - 1 && o.order !== 'best-first';
-    let srcStart = h.start;
-    let srcEnd = Math.min(asset.duration, h.end);
-    // beat sync: nudge the cut so the next clip lands on a beat
-    if (o.beatSync && beats?.length) {
-      const desiredEnd = cursor + (srcEnd - srcStart);
-      const snapped = snapToBeat(desiredEnd, beats, 0.6);
-      srcEnd = Math.min(asset.duration, Math.max(srcStart + 1, srcEnd + (snapped - desiredEnd)));
-    }
-    const kills = killsIn(asset, h);
-    const lastKill = kills[kills.length - 1];
+    const isFinaleHighlight = idx === list.length - 1 && o.order !== 'best-first';
+    const pace = pacing[Math.min(pacing.length - 1, Math.floor((cursor / estTotal) * pacing.length))] ?? 1;
+    const shots = planShots(ref, baseShot ? baseShot * pace : undefined);
     const transform = vertical ? { fit: 'blur-fill' as const, scale: 1.25 } : {};
-    const mk = (inPt: number, outPt: number, speed: number): MediaClip =>
-      createMediaClip(asset, cursor, {
-        in: inPt,
-        duration: (outPt - inPt) / speed,
-        speed,
-        filters: { ...filters },
-        transform: { ...createMediaClip(asset, 0).transform, ...transform },
-        label: h.label,
-      });
+    const filters = filtersFor(asset);
+    const highlightPieces: MediaClip[] = [];
+    const usedKills: number[] = [];
 
-    const pieces: MediaClip[] = [];
-    if (o.slowmoFinale && isFinale && lastKill !== undefined && lastKill - 0.5 > srcStart && lastKill + 0.9 < srcEnd) {
-      const a = lastKill - 0.5;
-      const b = lastKill + 0.9;
-      pieces.push(mk(srcStart, a, 1));
-      pieces.push(mk(a, b, 0.4));
-      pieces.push(mk(b, srcEnd, 1));
-    } else pieces.push(mk(srcStart, srcEnd, 1));
+    shots.forEach((shot, si) => {
+      let srcStart = shot.in;
+      let srcEnd = shot.out;
+      const lastKill = shot.kills[shot.kills.length - 1];
+      const slowmo = o.slowmoFinale && isFinaleHighlight && si === shots.length - 1 && lastKill !== undefined;
+      if (slowmo) srcEnd = Math.min(asset.duration, Math.max(srcEnd, lastKill + SLOWMO.after + 0.5));
+      const canSlow = slowmo && lastKill - SLOWMO.before > srcStart && lastKill + SLOWMO.after < srcEnd;
+      const extra = canSlow ? (SLOWMO.before + SLOWMO.after) * (1 / SLOWMO.speed - 1) : 0;
 
-    for (const clip of pieces) {
-      clip.start = cursor;
-      if (clip === pieces[0] && idx > 0 && o.transition !== 'none') clip.transitionIn = { kind: o.transition, duration: o.transition === 'flash' ? 0.25 : 0.35 };
-      if (clip.speed < 1) clip.shake = 0.2;
-      // zoom punches on kills inside this piece
-      if (o.zoomOnKills) {
-        const pieceSrcEnd = clip.in + clip.duration * clip.speed;
-        for (const k of kills) {
-          if (k < clip.in || k >= pieceSrcEnd) continue;
-          const at = (k - clip.in) / clip.speed;
-          clip.zooms.push({ id: uid('zm_'), at: Math.max(0, at - 0.05), duration: 0.7 / clip.speed, scale: 1.18, focusX: 0.5, focusY: 0.5 });
-        }
+      // beat sync: make the cut OUT of this shot land on a beat
+      if (snapBeats) {
+        const desiredEnd = cursor + (srcEnd - srcStart) + extra;
+        const tolerance = style ? (style.beatSync >= 0.3 ? period / 2 + 0.01 : 0.12) : 0.6;
+        const delta = snapToBeat(desiredEnd, snapBeats, tolerance) - desiredEnd;
+        if (baseShot) {
+          // keep the kill's position relative to the cut: move the start, not the end
+          const firstKill = shot.kills[0] ?? srcEnd;
+          const latestStart = Math.min(firstKill - 0.25, canSlow ? lastKill - SLOWMO.before - 0.05 : Infinity);
+          const newStart = srcStart - delta;
+          if (newStart >= 0 && newStart <= latestStart && srcEnd - newStart >= 0.4) srcStart = newStart;
+          else srcEnd = Math.min(asset.duration, Math.max(srcStart + 0.4, srcEnd + delta));
+        } else srcEnd = Math.min(asset.duration, Math.max(srcStart + 1, srcEnd + delta));
       }
-      video.clips.push(clip);
-      cursor += clip.duration;
-    }
+
+      const mk = (inPt: number, outPt: number, speed: number): MediaClip =>
+        createMediaClip(asset, cursor, {
+          in: inPt,
+          duration: (outPt - inPt) / speed,
+          speed,
+          filters: { ...filters },
+          transform: { ...createMediaClip(asset, 0).transform, ...transform },
+          label: h.label,
+        });
+      const pieces: MediaClip[] = [];
+      if (canSlow && lastKill - SLOWMO.before > srcStart && lastKill + SLOWMO.after < srcEnd) {
+        const a = lastKill - SLOWMO.before;
+        const b = lastKill + SLOWMO.after;
+        pieces.push(mk(srcStart, a, 1), mk(a, b, SLOWMO.speed), mk(b, srcEnd, 1));
+      } else pieces.push(mk(srcStart, srcEnd, 1));
+
+      pieces.forEach((clip, pi) => {
+        clip.start = cursor;
+        if (pi === 0 && cutIndex > 0) {
+          const kind = nextTransition();
+          if (kind !== 'none') clip.transitionIn = { kind, duration: kind === 'flash' ? 0.22 : kind === 'fade' ? 0.3 : 0.35 };
+        }
+        if (clip.speed < 1) clip.shake = 0.2;
+        if (o.zoomOnKills) {
+          const pieceSrcEnd = clip.in + clip.duration * clip.speed;
+          for (const k of shot.kills) {
+            if (k < clip.in || k >= pieceSrcEnd) continue;
+            const at = (k - clip.in) / clip.speed;
+            clip.zooms.push({ id: uid('zm_'), at: Math.max(0, at - 0.05), duration: 0.7 / clip.speed, scale: 1.18, focusX: 0.5, focusY: 0.5 });
+          }
+        }
+        video.clips.push(clip);
+        highlightPieces.push(clip);
+        cursor += clip.duration;
+      });
+      cutIndex++;
+      for (const k of shot.kills) if (k >= srcStart && k < srcEnd) usedKills.push(k);
+    });
+    if (!highlightPieces.length) return;
 
     // text callouts at the moment of the multi-kill
-    const clipStartTimeline = pieces[0].start;
     const toTimeline = (src: number) => {
-      for (const c of pieces) {
+      for (const c of highlightPieces) {
         const e = c.in + c.duration * c.speed;
         if (src >= c.in && src < e) return c.start + (src - c.in) / c.speed;
       }
-      return clipStartTimeline;
+      return highlightPieces[0].start;
     };
-    if (o.callouts && kills.length >= 2) {
-      const text = calloutText(kills.length);
-      if (text) callouts.clips.push(createTextClip('callout', text, toTimeline(lastKill), 1.6));
+    if (o.callouts && usedKills.length >= 2) {
+      const text = calloutText(usedKills.length);
+      if (text) callouts.clips.push(createTextClip('callout', text, toTimeline(usedKills[usedKills.length - 1]), 1.6));
     }
     if (o.killCounter) {
-      for (const k of kills) {
+      for (const k of usedKills) {
         killCount++;
-        const t = toTimeline(k);
-        callouts.clips.push(createTextClip('counter', `${killCount} ☠`, t, 0.9, { x: 0.9, y: 0.12 }));
+        callouts.clips.push(createTextClip('counter', `${killCount} ☠`, toTimeline(k), 0.9, { x: 0.9, y: 0.12 }));
       }
     }
   });

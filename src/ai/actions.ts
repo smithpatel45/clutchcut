@@ -2,8 +2,9 @@
 import type { Asset, GamePreset, MediaClip, Project, TransitionKind } from '../types';
 import { useEditor } from '../store/editor';
 import { useSettings } from '../store/settings';
-import { saveProject } from '../store/persist';
-import { analyzeGameplay, analyzeMusic, deriveHighlights } from './highlights';
+import { listStyles, saveProject, saveStyle } from '../store/persist';
+import { analyzeGameplay, analyzeMusic, analyzeReference, deriveHighlights } from './highlights';
+import { BUILTIN_STYLES, styleSummary, type MontageStyle } from './style';
 import { DEFAULT_MONTAGE, addFacecam, buildMontage, makeShort, removeDeadTime, type HighlightRef, type MontageOptions, type ShortLayout } from './montage';
 import { transcribe, wordsToCaptionClips } from './captions';
 import { newTrack } from '../store/timelineOps';
@@ -63,8 +64,30 @@ async function openAsNewProject(p: Project) {
   await saveProject(p);
 }
 
-export async function createMontage(partial: Partial<MontageOptions> & { highlightIds?: string[] } = {}) {
+/** Learn a montage style from a reference video. Only the measurements are kept. */
+export async function learnStyle(file: File): Promise<MontageStyle> {
+  try {
+    S().setBusy('style', `Studying ${file.name}`, 0);
+    const style = await analyzeReference(file, (stage, p) => S().setBusy('style', `${stage.replace('gameplay', 'the edit')} — ${file.name}`, p));
+    await saveStyle(style);
+    S().toast(`Style learned from ${file.name}: ${styleSummary(style)}`, 'success');
+    return style;
+  } finally {
+    S().setBusy('style', null);
+  }
+}
+
+/** Built-in + saved styles; finds one by id or (case-insensitive) name. */
+export async function findStyle(idOrName: string): Promise<MontageStyle | undefined> {
+  const all = [...BUILTIN_STYLES, ...(await listStyles())];
+  const q = idOrName.trim().toLowerCase();
+  return all.find((x) => x.id === idOrName) ?? all.find((x) => x.name.toLowerCase() === q) ?? all.find((x) => x.name.toLowerCase().includes(q));
+}
+
+export async function createMontage(input: Partial<MontageOptions> & { highlightIds?: string[] } = {}) {
   const s = S();
+  // drop undefined values so they don't override the defaults
+  const partial = Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined)) as typeof input;
   let refs = allHighlightRefs();
   if (partial.highlightIds?.length) refs = refs.filter((r) => partial.highlightIds!.includes(r.highlight.id));
   if (!refs.length) throw new Error('No highlights yet. Analyze a gameplay recording first.');
@@ -86,7 +109,14 @@ export async function createMontage(partial: Partial<MontageOptions> & { highlig
   }
   const p = buildMontage(S().project, refs, opts);
   await openAsNewProject(p);
-  S().toast(`Montage built: ${p.tracks.find((t) => t.kind === 'video')?.clips.length ?? 0} clips. Tweak anything, then export!`, 'success');
+  const vclips = p.tracks.find((t) => t.kind === 'video')?.clips ?? [];
+  const len = vclips.reduce((a, c) => Math.max(a, c.start + c.duration), 0);
+  const short = opts.targetLength > 0 && len < opts.targetLength * 0.6;
+  S().toast(
+    `Montage built: ${vclips.length} clips, ${Math.round(len)}s${opts.style ? ` in the "${opts.style.name}" style` : ''}.` +
+      (short ? ` That's all the action your highlights have at this pace. Add more recordings, or pick a slower style for a longer video.` : ' Tweak anything, then export!'),
+    'success',
+  );
   return p;
 }
 

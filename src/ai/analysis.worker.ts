@@ -12,18 +12,28 @@ export interface AnalyzeRequest {
   videoFps: number; // frames sampled per second
   audioRate: number; // feature values per second
   beatMode: boolean; // music: produce a 100 Hz onset envelope for beat tracking
+  /** Reference montage for style matching: 100 Hz audio onsets (beats) + video features. */
+  styleMode?: boolean;
 }
 
 export interface RawFeatures {
   duration: number;
   audioRate: number;
   loudness: number[];
-  onset: number[];
+  onset: number[]; // high-passed transients (gunshots, hi-hats)
+  onsetFull: number[]; // full-band energy rises (kick drums, the beat)
   videoRate: number;
   motion: number[];
   bannerLevel: number[];
   feedLevel: number[];
   quality: number[]; // sharpness * colorfulness
+  // per-frame look & editing features (style matching, colour matching)
+  histDiff: number[]; // 0..1 colour-histogram change vs previous frame (hard cuts)
+  histDiff3: number[]; // 0..1 change vs 3 frames back (dissolves)
+  luma: number[]; // 0..1 mean brightness
+  lumaStd: number[]; // 0..1 brightness spread (contrast)
+  sat: number[]; // 0..1 mean saturation
+  vignette: number[]; // centre minus edge brightness, 0..1
 }
 
 export type WorkerMsg =
@@ -46,17 +56,24 @@ self.onmessage = async (ev: MessageEvent<AnalyzeRequest>) => {
 async function analyze(req: AnalyzeRequest): Promise<RawFeatures> {
   const input = new Input({ source: new BlobSource(req.file), formats: ALL_FORMATS });
   const duration = await input.computeDuration();
-  const audioRate = req.beatMode ? 100 : req.audioRate;
+  const audioRate = req.beatMode || req.styleMode ? 100 : req.audioRate;
   const res: RawFeatures = {
     duration,
     audioRate,
     loudness: [],
     onset: [],
+    onsetFull: [],
     videoRate: req.videoFps,
     motion: [],
     bannerLevel: [],
     feedLevel: [],
     quality: [],
+    histDiff: [],
+    histDiff3: [],
+    luma: [],
+    lumaStd: [],
+    sat: [],
+    vignette: [],
   };
 
   // ---------------- audio ----------------
@@ -66,6 +83,9 @@ async function analyze(req: AnalyzeRequest): Promise<RawFeatures> {
     const energy = new Float64Array(n);
     const count = new Uint32Array(n);
     const hfFlux = new Float64Array(n);
+    const fullFlux = new Float64Array(n);
+    let subFull = 0;
+    let prevSubFull = 0;
     // transient detector: high-passed energy in 10 ms sub-frames, positive differences
     const SUB = 0.01;
     let prevSample = 0;
@@ -92,12 +112,18 @@ async function analyze(req: AnalyzeRequest): Promise<RawFeatures> {
             const b = Math.min(n - 1, Math.floor(subIndex * SUB * audioRate));
             if (flux > hfFlux[b]) hfFlux[b] = flux;
             prevSubEnergy = e;
+            const ef = subFull / subCount;
+            const fluxFull = Math.max(0, Math.sqrt(ef) - Math.sqrt(prevSubFull));
+            if (fluxFull > fullFlux[b]) fullFlux[b] = fluxFull;
+            prevSubFull = ef;
           }
           subIndex = si;
           subEnergy = 0;
+          subFull = 0;
           subCount = 0;
         }
         subEnergy += hp * hp;
+        subFull += x * x;
         subCount++;
       }
       if (timestamp - lastReport > 10) {
@@ -107,6 +133,7 @@ async function analyze(req: AnalyzeRequest): Promise<RawFeatures> {
     }
     res.loudness = Array.from(energy, (e, i) => (count[i] ? Math.sqrt(e / count[i]) : 0));
     res.onset = Array.from(hfFlux);
+    res.onsetFull = Array.from(fullFlux);
   }
   if (req.beatMode) {
     input.dispose();
@@ -126,6 +153,12 @@ async function analyze(req: AnalyzeRequest): Promise<RawFeatures> {
       for (let t = 0; t < duration; t += step) yield t;
     };
     let prevLuma: Float32Array | null = null;
+    const hists: Float32Array[] = []; // last 3 frames' 64-bin RGB histograms
+    const histDist = (a: Float32Array, b: Float32Array) => {
+      let d = 0;
+      for (let i = 0; i < 64; i++) d += Math.abs(a[i] - b[i]);
+      return d / 2;
+    };
     const roiPx = (r: GameRoi['banner']) => ({
       x0: Math.floor(r.x * W),
       y0: Math.floor(r.y * H),
@@ -142,6 +175,12 @@ async function analyze(req: AnalyzeRequest): Promise<RawFeatures> {
         res.bannerLevel.push(0);
         res.feedLevel.push(0);
         res.quality.push(0);
+        res.histDiff.push(0);
+        res.histDiff3.push(0);
+        res.luma.push(res.luma[res.luma.length - 1] ?? 0);
+        res.lumaStd.push(res.lumaStd[res.lumaStd.length - 1] ?? 0);
+        res.sat.push(res.sat[res.sat.length - 1] ?? 0);
+        res.vignette.push(res.vignette[res.vignette.length - 1] ?? 0);
         continue;
       }
       wctx.drawImage(wc.canvas as OffscreenCanvas, 0, 0, W, H);
@@ -153,11 +192,39 @@ async function analyze(req: AnalyzeRequest): Promise<RawFeatures> {
       let yb = 0;
       let rg2 = 0;
       let yb2 = 0;
+      const hist = new Float32Array(64);
+      let lSum = 0;
+      let lSq = 0;
+      let satSum = 0;
+      let innerN = 0;
+      let cSum = 0;
+      let cN = 0;
+      let eSum = 0;
+      let eN = 0;
       for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
         const r = px[p];
         const g = px[p + 1];
         const b = px[p + 2];
         luma[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+        hist[((r >> 6) << 4) | ((g >> 6) << 2) | (b >> 6)]++;
+        const x = i % W;
+        const y = (i / W) | 0;
+        const inner = x >= W * 0.12 && x <= W * 0.88 && y >= H * 0.12 && y <= H * 0.88;
+        if (inner) {
+          // brightness / contrast / saturation from the inner frame, so vignettes don't skew them
+          lSum += luma[i];
+          lSq += luma[i] * luma[i];
+          const mx = Math.max(r, g, b);
+          satSum += mx ? (mx - Math.min(r, g, b)) / mx : 0;
+          innerN++;
+        }
+        if (x > W * 0.25 && x < W * 0.75 && y > H * 0.25 && y < H * 0.75) {
+          cSum += luma[i];
+          cN++;
+        } else if (x < W * 0.12 || x > W * 0.88 || y < H * 0.12 || y > H * 0.88) {
+          eSum += luma[i];
+          eN++;
+        }
         if (prevLuma) motion += Math.abs(luma[i] - prevLuma[i]);
         const a = r - g;
         const c = 0.5 * (r + g) - b;
@@ -186,6 +253,16 @@ async function analyze(req: AnalyzeRequest): Promise<RawFeatures> {
       res.bannerLevel.push(roiActivity(px, W, banner));
       res.feedLevel.push(roiActivity(px, W, feed));
       res.quality.push(Math.sqrt(Math.max(0, lapVar)) * (1 + colorfulness / 60));
+      for (let i = 0; i < 64; i++) hist[i] /= N;
+      res.histDiff.push(hists.length ? histDist(hist, hists[hists.length - 1]) : 0);
+      res.histDiff3.push(hists.length >= 3 ? histDist(hist, hists[0]) : 0);
+      hists.push(hist);
+      if (hists.length > 3) hists.shift();
+      const mean = lSum / Math.max(1, innerN);
+      res.luma.push(mean / 255);
+      res.lumaStd.push(Math.sqrt(Math.max(0, lSq / Math.max(1, innerN) - mean * mean)) / 255);
+      res.sat.push(satSum / Math.max(1, innerN));
+      res.vignette.push(Math.max(0, (cN ? cSum / cN : 0) - (eN ? eSum / eN : 0)) / 255);
       prevLuma = luma;
       if (k % 20 === 0) post({ type: 'progress', stage: 'Watching gameplay', progress: 0.35 + 0.65 * Math.min(1, (k * step) / duration) });
     }

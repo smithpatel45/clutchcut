@@ -254,3 +254,11 @@ kbd { background: var(--panel-3); border: 1px solid var(--border); border-bottom
 }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---------- montage style matching ---------- */
+.style-picker { display: flex; flex-direction: column; gap: 8px; padding-bottom: 10px; margin-bottom: 2px; border-bottom: 1px dashed var(--border); }
+.style-card { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel-3); }
+.pace-bars { display: flex; align-items: flex-end; gap: 4px; height: 34px; }
+.pace-bars > div { flex: 1; border-radius: 3px 3px 0 0; background: linear-gradient(180deg, var(--accent), color-mix(in srgb, var(--accent) 45%, transparent)); }
+.mix-bar { display: flex; height: 8px; border-radius: 99px; overflow: hidden; background: var(--panel-2); }
+.mix-bar > div { min-width: 3px; }

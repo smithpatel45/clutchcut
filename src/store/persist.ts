@@ -1,6 +1,7 @@
 // Local persistence: projects + media files live in this browser's IndexedDB. Nothing is uploaded anywhere.
 import { createStore, del, get, set } from 'idb-keyval';
 import type { Project } from '../types';
+import type { MontageStyle } from '../ai/style';
 import { useEditor } from './editor';
 
 const db = createStore('clutchcut', 'kv');
@@ -68,6 +69,21 @@ export async function saveMedia(assetId: string, file: File): Promise<void> {
   } catch (e) {
     console.warn('Could not store media in IndexedDB (quota?)', e);
   }
+}
+
+// ---------- Montage styles learned from reference videos (numbers only) ----------
+
+export async function listStyles(): Promise<MontageStyle[]> {
+  return ((await get<MontageStyle[]>('styles', db)) ?? []).sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export async function saveStyle(style: MontageStyle): Promise<void> {
+  const list = (await listStyles()).filter((s) => s.id !== style.id);
+  await set('styles', [style, ...list], db);
+}
+
+export async function deleteStyle(id: string): Promise<void> {
+  await set('styles', (await listStyles()).filter((s) => s.id !== id), db);
 }
 
 export async function lastProjectId(): Promise<string | undefined> {

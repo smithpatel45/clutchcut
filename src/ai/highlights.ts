@@ -3,6 +3,7 @@ import type { Asset, AssetAnalysis, GamePreset } from '../types';
 import { GAME_PRESETS } from '../lib/presets';
 import { normalize, smooth } from '../lib/util';
 import type { AnalyzeRequest, RawFeatures, WorkerMsg } from './analysis.worker';
+import { colorStats, extractStyle, type MontageStyle } from './style';
 import { DEFAULT_HL, buildHighlights, estimateBeats, findKillEvents, fuseAction, onsetFromLevel, resampleMax, type HighlightOptions } from './dsp';
 
 export const ANALYSIS_RATE = 10; // feature values per second stored on the asset
@@ -72,6 +73,7 @@ export async function analyzeGameplay(asset: Asset, file: File, o: AnalyzeOption
     action: [],
     highlights: [],
     thumbnailTimes: [],
+    color: colorStats(raw),
     game: o.game,
     analyzedAt: Date.now(),
   };
@@ -101,7 +103,26 @@ export async function analyzeMusic(file: File, onProgress: (stage: string, p: nu
     onProgress,
     signal,
   );
-  return estimateBeats(normalize(raw.onset), raw.audioRate, raw.duration);
+  return estimateBeats(beatEnvelope(raw), raw.audioRate, raw.duration);
+}
+
+/** Measures how a reference montage is edited (style matching). Only numbers come back, never frames. */
+export async function analyzeReference(file: File, onProgress: (stage: string, p: number) => void, signal?: AbortSignal): Promise<MontageStyle> {
+  const raw = await runWorker(
+    { type: 'analyze', file, roi: GAME_PRESETS.generic, videoFps: 15, audioRate: 100, beatMode: false, styleMode: true },
+    onProgress,
+    signal,
+  );
+  if (!raw.luma.length) throw new Error('This file has no video track your browser can decode.');
+  return extractStyle({ ...raw, onset: beatEnvelope(raw), rate: raw.videoRate }, file.name.replace(/\.[^.]+$/, ''));
+}
+
+/** Onset envelope for music: mostly the full-band "thump" (kicks), plus some high-end snap (snares). */
+function beatEnvelope(raw: RawFeatures): number[] {
+  const full = normalize(raw.onsetFull ?? []);
+  const hf = normalize(raw.onset);
+  if (!full.length) return hf;
+  return full.map((v, i) => Math.max(v, 0.6 * (hf[i] ?? 0)));
 }
 
 function round(arr: number[]): number[] {

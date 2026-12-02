@@ -25,6 +25,21 @@ export all run locally in the browser through WebCodecs, Web Workers and WebGPU/
 - **Action graph** shows the intensity over time. Click it to jump, and drag the sensitivity slider to retune instantly.
 - Everything runs in a Web Worker. A 60-second 720p clip takes about 3 seconds to analyze.
 
+### 🎨 Style matching: edit like the montages you love
+Pick any montage you like (your own best edit, or a creator whose style you admire) and click
+**Match a montage I like…** in AI → Auto montage. ClutchCut measures how it's edited:
+
+| Measured | Used for |
+|---|---|
+| **Shot length** and **pacing curve** (does it speed up towards the end?) | Fast styles cut each play into short shots around every kill. Slow styles keep whole plays |
+| **Cuts on the beat** (scored against chance, not just "near a beat") | Snapping every cut to your music's beat |
+| **Transition mix** (hard cut / flash / fade) | Spreading the same mix through your montage |
+| **Colour grade** (brightness, contrast, saturation, vignette) | Colour-matching each of your recordings to that look |
+
+Only these numbers are saved; the reference video itself isn't stored or reused. Three built-in
+styles (**Hype: fast cuts**, **Cinematic: slow and moody**, **Clean: whole plays**) work right away.
+You can also ask the AI assistant for a montage "in my Hype style".
+
 ### 🎬 One-click edits
 | Button | What you get |
 |---|---|
@@ -67,6 +82,7 @@ project through the same tools the buttons use.
 3. Go to **AI → Analyze gameplay** with **Valorant** selected.
 4. Click **Build montage**, **Cut dead time** or the 📱 icon on a highlight to **Make Short**.
 5. Add music in the **Media** tab (set its role to *Music* so montages beat-sync to it).
+   Optional: in **Auto montage → Edit style**, pick a built-in style or **Match a montage I like…**
 6. **Export**, then **Thumbnail**, then **Publish** for your title, description and chapters.
 
 **Tips for better kill detection**
@@ -164,6 +180,7 @@ src/
 
 - **One renderer, two outputs:** the same `renderFrame()` draws the live preview (from `<video>` elements) and the export (from frame-accurate decoded samples), so what you see is what you export.
 - **Kill detection** samples frames at 4 fps at 320×180, measures "HUD pop-up" pixels (bright or saturated) in the game's kill-banner and killfeed regions, turns that into an onset signal, and keeps rising edges that coincide with gunshot-like audio transients.
+- **Style matching** samples the reference at 15 fps and finds edits from colour-histogram jumps, single-frame pixel spikes (jump cuts between similar shots), brightness bursts (flashes) and dips or dissolves (fades). It reads the music's beat from a full-band onset envelope. Tested by round-tripping a synthetic montage with known edits: typical shot length and transition mix came back within a few percent, and beat sync was 100%.
 - **Honest caveat:** detection is heuristic, not a trained model, so custom HUDs, colorblind modes or very dark maps can fool it. The sensitivity slider and manual highlight editing cover that. Contributions with trained detectors are very welcome!
 
 ## Privacy
