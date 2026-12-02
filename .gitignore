@@ -1,0 +1,12 @@
+node_modules
+dist
+*.local
+.DS_Store
+*.log
+coverage
+.vite
+*.tsbuildinfo
+.claude/settings.local.json
+.env
+.env.*
+.claude/
